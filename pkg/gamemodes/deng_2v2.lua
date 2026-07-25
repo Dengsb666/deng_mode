@@ -1,9 +1,15 @@
 -- SPDX-License-Identifier: GPL-3.0-or-later
 
 local desc = [[
-  # 统率二军·轮选
+  # 2v2双排
 
   两名玩家分别控制一、四号位和二、三号位，以公共十六将池进行轮选。
+
+  座位顺序固定为一、二、三、四号位；身份顺序为忠臣、反贼、反贼、忠臣。
+
+  一名角色死亡后，同阵营的另一名角色摸一张牌。队友之间互相可见手牌。
+
+  第一回合角色的摸牌阶段少摸一张牌，四号位额外获得一张初始手牌。
 
   二、三号位阵营先选一名，然后双方依次选两名，最后由二、三号位阵营选择一名。
   双方各获得八名候选武将，并从中选择两名武将上场。
@@ -238,6 +244,15 @@ local function getLogic()
     room:askToChooseKingdom(room.players)
   end
 
+  function logic:attachSkillToPlayers()
+    GameLogic.attachSkillToPlayers(self)
+
+    local room = self.room
+    if room:getSettings("enableLimitFeiyang") then
+      room:handleAddLoseSkills(room.players[4], "m_2v2_feiyang", nil, false)
+    end
+  end
+
   return logic
 end
 
@@ -246,6 +261,12 @@ local mode = fk.CreateGameMode{
   minPlayer = 2,
   maxPlayer = 2,
   rule = "#m_2v2_rule&",
+  -- 完全继承官方2v2的包兼容规则，避免模式专属卡包误入牌堆。
+  blacklist = function(self, package)
+    return table.contains(package.game_modes_blacklist or Util.DummyTable, "m_2v2_mode") or
+      (package.game_modes_whitelist and
+        not table.contains(package.game_modes_whitelist, "m_2v2_mode"))
+  end,
   feasible = function(self, settings)
     return settings.playerNum == 2
   end,
@@ -287,8 +308,19 @@ local mode = fk.CreateGameMode{
   end,
 }
 
+local W = require "ui_emu.preferences"
+mode.ui_settings = {
+  W.PreferenceGroup {
+    title = "Game Rule",
+    W.SwitchRow {
+      _settingsKey = "enableLimitFeiyang",
+      title = "m_2v2_limit_feiyang",
+    },
+  },
+}
+
 Fk:loadTranslationTable{
-  ["deng_2v2_mode"] = "统率二军·轮选",
+  ["deng_2v2_mode"] = "2v2双排",
   [":deng_2v2_mode"] = desc,
   ["deng_team14"] = "一四号位阵营",
   ["deng_team23"] = "二三号位阵营",
@@ -299,4 +331,3 @@ Fk:loadTranslationTable{
 }
 
 return mode
-
