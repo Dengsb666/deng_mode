@@ -15,6 +15,49 @@ local desc = [[
   双方各获得八名候选武将，并从中选择两名武将上场。
 ]]
 
+--- 从所有可用武将中随机抽取不同真名的候选武将，并为每个真名随机选择一个形态。
+---@param room Room
+---@param n integer
+---@return string[]
+local function getUniqueGeneralCandidates(room, n)
+  local groups = {}
+  local trueNames = {}
+
+  for name, general in pairs(Fk.generals) do
+    if Fk:canUseGeneral(name) then
+      local trueName = general.trueName
+      if not groups[trueName] then
+        groups[trueName] = {}
+        table.insert(trueNames, trueName)
+      end
+      table.insert(groups[trueName], name)
+    end
+  end
+
+  if #trueNames < n then return {} end
+
+  room:shuffleTable(trueNames)
+  local selectedTrueNames = {}
+  local result = {}
+  for i = 1, n do
+    local trueName = trueNames[i]
+    local variants = groups[trueName]
+    room:shuffleTable(variants)
+    table.insert(result, variants[1])
+    selectedTrueNames[trueName] = true
+  end
+
+  -- 这些人物已经进入候选池，不应再被后续更换武将类效果从武将牌堆中抽到。
+  for i = #room.general_pile, 1, -1 do
+    local general = Fk.generals[room.general_pile[i]]
+    if general and selectedTrueNames[general.trueName] then
+      table.remove(room.general_pile, i)
+    end
+  end
+
+  return result
+end
+
 ---@param room Room
 local function summonControlledPlayers(room)
   local first = room.players[1]
@@ -42,8 +85,10 @@ local function getLogic()
   function logic:initialize(room)
     GameLogic.initialize(self, room)
     room:setBanner("is_2v2_duel", true)
-    -- 一人控制多个角色时不支持手气卡。
+    -- 一人控制多个角色时不支持手气卡；固定选将流程也不允许自由选将。
+    room.settings._game = room.settings._game or {}
     room.settings._game.luckTime = 0
+    room.settings._game.enableFreeAssign = false
   end
 
   function logic:assignRoles()
@@ -121,7 +166,7 @@ local function getLogic()
     -- 一号位代表一、四号位阵营，二号位代表二、三号位阵营。
     local team14 = room.players[1]
     local team23 = room.players[2]
-    local allGenerals = room:getNGenerals(16)
+    local allGenerals = getUniqueGeneralCandidates(room, 16)
     if #allGenerals < 16 then
       room:sendLog{
         type = "#NoGeneralDraw",
@@ -160,6 +205,7 @@ local function getLogic()
             my_selected = mySelected,
             ur_selected = otherSelected,
             prompt = prompt,
+            no_convert = true,
           },
         },
       })
@@ -169,7 +215,7 @@ local function getLogic()
         ---@cast result any
         for index, id in ipairs(result.ids) do
           local general = result.generals[index]
-          -- 同名替换可能改变展示武将，因此同步更新公共池。
+          -- 以客户端实际确认的展示武将为准，同步更新公共池。
           allGenerals[id + 1] = general
           table.insert(mySelected, id)
           table.insert(myGenerals, general)
