@@ -3,7 +3,8 @@
 local desc = [[
   # 2v2排位4人
 
-  四名玩家随机分为两队，座位顺序固定为一、二、三、四号位；一、四号位为一队，二、三号位为另一队。
+  等待房间中前两名玩家为一队，后两名玩家为一队。开局时随机决定两队分别进入一、四号位或二、三号位；
+  游戏座次仍固定为一、二、三、四号位，一、四号位为一队，二、三号位为另一队。
 
   两队共享一个十六将候选池。候选武将按二、一、四、三的顺序轮流抓取，循环四轮；每名角色抓取四张，
   因此每队拥有八名共享候选武将。
@@ -64,6 +65,8 @@ local function getLogic()
 
   function logic:initialize(room)
     GameLogic.initialize(self, room)
+    -- GameLogic:run会在assignRoles前洗一次room.players，因此须先保存等待房间槽位顺序。
+    self.waiting_room_order = table.simpleClone(room.players)
     -- 固定抓将和固定队伍流程不允许自由选将。
     room.settings._game = room.settings._game or {}
     room.settings._game.enableFreeAssign = false
@@ -71,8 +74,21 @@ local function getLogic()
 
   function logic:assignRoles()
     local room = self.room
-    -- 洗座位等价于在四名玩家中随机抽取两两队友。
-    table.shuffle(room.players)
+    local waitingOrder = self.waiting_room_order
+    if not waitingOrder or #waitingOrder ~= 4 then
+      waitingOrder = table.simpleClone(room.players)
+    end
+
+    -- 等待房间1、2号槽为一队，3、4号槽为一队；只随机两队落在哪一侧。
+    local side = { "team14", "team23" }
+    room:shuffleTable(side)
+    if side[1] == "team14" then
+      -- 槽位1/2 -> 座次1/4；槽位3/4 -> 座次2/3。
+      room.players = { waitingOrder[1], waitingOrder[3], waitingOrder[4], waitingOrder[2] }
+    else
+      -- 槽位1/2 -> 座次2/3；槽位3/4 -> 座次1/4。
+      room.players = { waitingOrder[3], waitingOrder[1], waitingOrder[2], waitingOrder[4] }
+    end
 
     local roles = { "loyalist", "rebel", "rebel", "loyalist" }
     for index, player in ipairs(room.players) do
@@ -130,26 +146,65 @@ local function getLogic()
       local myGenerals = isTeam14 and team14Generals or team23Generals
       local teamName = isTeam14 and "deng_team14" or "deng_team23"
 
-      local result = room:askToCustomDialog(player, {
-        skill_name = "deng_2v2_4_mode",
-        qml_path = "packages/gamemode/qml/1v1.qml",
-        extra_data = {
-          generals = allGenerals,
-          num = 1,
-          my_selected = mySelected,
-          ur_selected = otherSelected,
-          prompt = "#deng_2v2_4-choose:::" .. teamName,
-          no_convert = true,
-        },
-      })
+      -- 抓将时队友也打开同一界面，但只有当前角色可以确认。
+      -- 这里直接使用 MiniGame 的新版协议（component/data），避免旧版
+      -- askToCustomDialog 的 path/data 字段在当前客户端无法创建组件。
+      local friend = isTeam14 and (player == room.players[1] and room.players[4] or room.players[1]) or
+        (player == room.players[2] and room.players[3] or room.players[2])
+      local draftData = {
+        generals = allGenerals,
+        my_selected = mySelected,
+        ur_selected = otherSelected,
+        active_player_id = player.id,
+        prompt = "#deng_2v2_4-choose:::" .. teamName,
+      }
+      local activeOnline = player.serverplayer:getState() == fk.Player_Online
+      local friendOnline = friend.serverplayer:getState() == fk.Player_Online
+      local result = ""
+
+      if activeOnline then
+        -- 当前抓将者是真人：只询问需要显示界面的真人，当前玩家确认即结束。
+        local participants = { player }
+        if friendOnline then table.insert(participants, friend) end
+        local req = Request:new(participants, "MiniGame", 1)
+        req.focus_text = "deng_2v2_4_mode"
+        req.receive_decode = false
+        req.timeout = room:getSettings("generalTimeout")
+        for _, p in ipairs(participants) do
+          local data = table.simpleClone(draftData)
+          data.friend_id = p == player and friend.id or player.id
+          p.mini_game_data = { type = "deng_2v2_4_draft", data = data }
+          req:setData(p, p.mini_game_data)
+          req:setDefaultReply(p, "")
+        end
+        req:ask()
+        result = req:getResult(player)
+        for _, p in ipairs(participants) do p.mini_game_data = nil end
+      elseif friendOnline then
+        -- 当前抓将者是机器人、队友是真人：给真人短暂展示只读推荐框，
+        -- 随后机器人自动确认；不能让无确认按钮的真人烧完整条计时。
+        local data = table.simpleClone(draftData)
+        data.friend_id = player.id
+        friend.mini_game_data = { type = "deng_2v2_4_draft", data = data }
+        local req = Request:new(friend, "MiniGame")
+        req.focus_text = "deng_2v2_4_mode"
+        req.receive_decode = false
+        req.timeout = math.min(2, room:getSettings("generalTimeout"))
+        req:setData(friend, friend.mini_game_data)
+        req:setDefaultReply(friend, "")
+        req:ask()
+        if data.recommended ~= nil then
+          result = { ids = { data.recommended } }
+        end
+        friend.mini_game_data = nil
+      end
 
       local selected = {}
-      if result ~= "" then
-        ---@cast result any
-        for index, id in ipairs(result.ids) do
-          local general = result.generals[index]
+      if type(result) == "table" and type(result.ids) == "table" then
+        for _, rawId in ipairs(result.ids) do
+          local id = tonumber(rawId)
+          local general = id and allGenerals[id + 1]
           if general and not table.contains(table.connect(mySelected, otherSelected), id) then
-            allGenerals[id + 1] = general
             table.insert(mySelected, id)
             table.insert(myGenerals, general)
             table.insert(selected, general)
@@ -187,15 +242,15 @@ local function getLogic()
       end
     end
 
-    -- 复用官方2v2的队友推荐、预选和确认交互；同队两人看到同一组候选。
+    -- 两名队友同时看到本队共享的八将池，分别预选、推荐并确认一名武将。
     local request = room:askToMiniGame(room.players, {
       skill_name = "deng_2v2_4_mode",
       game_type = "deng_2v2_4_sel",
       data_table = {
-        [room.players[1].id] = { friend_id = room.players[4].id, me = team14Generals, friend = team14Generals },
-        [room.players[4].id] = { friend_id = room.players[1].id, me = team14Generals, friend = team14Generals },
-        [room.players[2].id] = { friend_id = room.players[3].id, me = team23Generals, friend = team23Generals },
-        [room.players[3].id] = { friend_id = room.players[2].id, me = team23Generals, friend = team23Generals },
+        [room.players[1].id] = { friend_id = room.players[4].id, generals = team14Generals },
+        [room.players[4].id] = { friend_id = room.players[1].id, generals = team14Generals },
+        [room.players[2].id] = { friend_id = room.players[3].id, generals = team23Generals },
+        [room.players[3].id] = { friend_id = room.players[2].id, generals = team23Generals },
       },
       timeout = room:getSettings("generalTimeout"),
     })
@@ -205,7 +260,7 @@ local function getLogic()
 
     local function chooseDistinctResult(player, candidates, used)
       local result = request:getResult(player)
-      if type(result) == "string" and result ~= "" and not table.contains(used, result) then
+      if type(result) == "string" and table.contains(candidates, result) and not table.contains(used, result) then
         table.insert(used, result)
         return result
       end
@@ -311,10 +366,30 @@ Fk:loadTranslationTable{
 }
 
 Fk:addMiniGame{
+  name = "deng_2v2_4_draft",
+  qml_path = "packages/deng_mode/qml/deng_2v2_4_draft",
+  default_choice = function()
+    return ""
+  end,
+  update_func = function(player, data)
+    local room = player.room
+    local miniData = player.mini_game_data and player.mini_game_data.data
+    if not miniData then return end
+    if data[1] == "recommend" then
+      miniData.recommended = tonumber(data[2])
+    end
+    local friend = room:getPlayerById(miniData.friend_id)
+    if friend then
+      friend:doNotify("UpdateMiniGame", data)
+    end
+  end,
+}
+
+Fk:addMiniGame{
   name = "deng_2v2_4_sel",
-  qml_path = "packages/gamemode/qml/2v2",
+  qml_path = "packages/deng_mode/qml/deng_2v2_4_shared",
   default_choice = function(player, data)
-    return data.me[1]
+    return data.generals[1]
   end,
   update_func = function(player, data)
     local room = player.room
